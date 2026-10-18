@@ -10,9 +10,11 @@ A native Python MCP (Model Context Protocol) server for WhatsApp integration pow
    - `whatsapp_send_message`: Sends text messages to any international phone number (e.g. `+919876543210`) or group JID (`12345@g.us`).
 3. **Media & File Dispatch**:
    - `whatsapp_send_file`: Sends local images, PDFs, Word docs, code files, audio, and videos with optional captions.
-4. **Group & Number Discovery**:
+4. **Contact & Group Discovery**:
+   - `whatsapp_list_contacts`: Searches and lists saved contacts/recipients from your address book.
    - `whatsapp_check_number`: Verifies if a given phone number is registered on WhatsApp.
    - `whatsapp_list_groups`: Lists all joined WhatsApp groups with participant counts and JIDs.
+   - `whatsapp_get_group_members`: Retrieves all participants of a group, resolving their real phone numbers, names, and admin roles.
 
 ---
 

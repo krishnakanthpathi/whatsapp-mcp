@@ -11,15 +11,17 @@ import logging
 import mimetypes
 import os
 import re
+import sqlite3
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
 from neonize.client import NewClient
-from neonize.events import ConnectedEv, QREv
+from neonize.events import ConnectedEv, DisconnectedEv, QREv
 from neonize.utils.jid import JID, build_jid
 
 # Load environment configuration
@@ -60,6 +62,23 @@ def on_connected(c: NewClient, _: ConnectedEv):
         logger.info("WhatsApp connected successfully! (Error fetching me: %s)", e)
 
 
+@client.event(DisconnectedEv)
+def on_disconnected(_client: NewClient, _ev: DisconnectedEv):
+    global is_client_connected
+    is_client_connected = False
+    logger.warning("WhatsApp client disconnected.")
+    try:
+        _client.stop()
+    except Exception as e:
+        logger.debug("Error stopping client on disconnect: %s", e)
+
+
+@client.event.qr
+def on_qr_bytes(_: NewClient, _data: bytes):
+    # Suppress default terminal QR print to avoid polluting stdout
+    pass
+
+
 @client.event(QREv)
 def on_qr(_: NewClient, qr_ev: QREv):
     global pairing_needed
@@ -67,13 +86,40 @@ def on_qr(_: NewClient, qr_ev: QREv):
     logger.warning("WhatsApp client is NOT paired yet. Please run 'python pair.py' in a terminal to pair via QR code.")
 
 
-def _start_whatsapp_thread():
-    """Runs the blocking neonize connection loop in a background daemon thread."""
-    logger.info("Starting WhatsApp client daemon (session: %s)...", DB_PATH)
+def is_device_paired() -> bool:
+    """Checks whether a paired companion device exists in the local database."""
     try:
-        client.connect()
+        if not Path(DB_PATH).exists():
+            return False
+        with sqlite3.connect(DB_PATH) as con:
+            cur = con.cursor()
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='whatsmeow_device';")
+            if not cur.fetchone():
+                return False
+            cur.execute("SELECT count(*) FROM whatsmeow_device;")
+            row = cur.fetchone()
+            return bool(row and row[0] > 0)
     except Exception as e:
-        logger.error("WhatsApp connection thread encountered an error: %s", e)
+        logger.warning("Error checking device pairing in DB: %s", e)
+        return False
+
+
+def _start_whatsapp_thread():
+    """Runs the blocking neonize connection loop in a background daemon thread with auto-reconnect."""
+    if not is_device_paired():
+        logger.warning("WhatsApp client is not paired yet. Skipping auto-connect until paired via 'python pair.py'.")
+        return
+
+    logger.info("Starting WhatsApp client daemon (session: %s)...", DB_PATH)
+    while True:
+        try:
+            client.connect()
+        except Exception as e:
+            logger.error("WhatsApp connection thread encountered an error: %s", e)
+        global is_client_connected
+        is_client_connected = False
+        logger.info("WhatsApp connection terminated. Reconnecting in 3 seconds...")
+        time.sleep(3)
 
 
 # ---------------------------------------------------------
@@ -85,22 +131,24 @@ def _resolve_jid(recipient: str) -> JID:
     recipient = recipient.strip()
     if "@" in recipient:
         user, server = recipient.split("@", 1)
-        return JID(User=user, Server=server)
+        return build_jid(user, server=server)
 
     # Strip non-digits (e.g. "+91 98765-43210" -> "919876543210")
     cleaned = re.sub(r"[^\d]", "", recipient)
     if not cleaned:
         raise ValueError(f"Invalid phone number or recipient format: {recipient}")
+    if len(cleaned) == 10 and cleaned[0] in "6789":
+        cleaned = f"91{cleaned}"
     return build_jid(cleaned)
 
 
 def _check_connection() -> Optional[Dict[str, Any]]:
     """Returns an error dictionary if client is not ready."""
-    if not client.is_logged_in() or pairing_needed:
+    if not is_device_paired() or pairing_needed:
         return {
             "error": "WhatsApp is not linked yet. Please run 'python pair.py' in a terminal to scan the QR code."
         }
-    if not is_client_connected and not client.is_connected():
+    if not is_client_connected or not client.is_connected:
         return {
             "error": "WhatsApp client is currently connecting or offline. Please retry in a few seconds."
         }
@@ -116,10 +164,10 @@ async def whatsapp_status() -> Dict[str, Any]:
     """
     Returns the current WhatsApp connection state, linked phone number, and account details.
     """
-    logged_in = client.is_logged_in()
-    connected = client.is_connected() or is_client_connected
+    paired = is_device_paired()
+    connected = bool(is_client_connected and client.is_connected)
 
-    if not logged_in:
+    if not paired:
         return {
             "status": "unpaired",
             "connected": False,
@@ -134,13 +182,14 @@ async def whatsapp_status() -> Dict[str, Any]:
                 "phone_number": f"+{me.JID.User}",
                 "push_name": getattr(me, "PushName", ""),
                 "jid": f"{me.JID.User}@{me.JID.Server}",
+                "platform": getattr(me, "Platform", ""),
             }
     except Exception as e:
         logger.warning("Could not fetch profile info: %s", e)
 
     return {
         "status": "connected" if connected else "connecting",
-        "logged_in": logged_in,
+        "paired": paired,
         "connected": connected,
         **user_info,
     }
@@ -256,8 +305,9 @@ async def whatsapp_send_file(
 @mcp.tool()
 async def whatsapp_check_number(phone_number: str) -> Dict[str, Any]:
     """
-    Verifies if a phone number is registered on WhatsApp and retrieves its canonical JID.
-    phone_number: Number with country code (e.g. '+919876543210').
+    Verifies if a phone number is registered on WhatsApp, retrieves its canonical JID,
+    and returns its saved contact name and push name if known.
+    phone_number: Number with country code (e.g. '+919876543210', '9492667840').
     """
     err = _check_connection()
     if err:
@@ -265,16 +315,47 @@ async def whatsapp_check_number(phone_number: str) -> Dict[str, Any]:
 
     try:
         cleaned = re.sub(r"[^\d]", "", phone_number)
+        if len(cleaned) == 10 and cleaned[0] in "6789":
+            cleaned = f"91{cleaned}"
+
         results = await asyncio.to_thread(client.is_on_whatsapp, cleaned)
         if not results:
-            return {"on_whatsapp": False, "phone_number": phone_number}
+            return {"on_whatsapp": False, "phone_number": f"+{cleaned}"}
 
         r = results[0]
+        verified_name = None
+        if hasattr(r, "VerifiedName") and hasattr(r.VerifiedName, "Details"):
+            verified_name = getattr(r.VerifiedName.Details, "verifiedName", "") or None
+
+        # Resolve contact name from local database
+        name = ""
+        push_name = ""
+        business_name = ""
+        try:
+            with sqlite3.connect(DB_PATH) as con:
+                cur = con.cursor()
+                row = cur.execute(
+                    """SELECT first_name, full_name, push_name, business_name 
+                       FROM whatsmeow_contacts 
+                       WHERE their_jid = ? OR their_jid LIKE ?;""",
+                    (f"{cleaned}@s.whatsapp.net", f"%{cleaned}%")
+                ).fetchone()
+                if row:
+                    name = row[1] or row[0] or row[2] or row[3] or ""
+                    push_name = row[2] or ""
+                    business_name = row[3] or ""
+        except Exception as e:
+            logger.debug("Could not lookup contact name in DB: %s", e)
+
         return {
             "on_whatsapp": bool(r.IsIn),
-            "query": r.Query,
-            "jid": f"{r.JID.User}@{r.JID.Server}" if r.JID else None,
-            "verified_name": getattr(r, "VerifiedName", None),
+            "phone_number": f"+{cleaned}",
+            "name": name or verified_name or push_name or None,
+            "saved_name": name or None,
+            "push_name": push_name or None,
+            "business_name": business_name or None,
+            "verified_name": verified_name,
+            "jid": f"{r.JID.User}@{r.JID.Server}" if r.JID else f"{cleaned}@s.whatsapp.net",
         }
     except Exception as e:
         logger.error("Error checking WhatsApp number: %s", e)
@@ -307,14 +388,139 @@ async def whatsapp_list_groups() -> List[Dict[str, Any]]:
         return [{"error": str(e)}]
 
 
+@mcp.tool()
+async def whatsapp_list_contacts(
+    query: Optional[str] = None,
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """
+    Lists contacts and saved recipients from the WhatsApp address book with optional search.
+    query: Optional search keyword to filter contacts by name or phone number.
+    limit: Maximum number of contacts to return (default: 50).
+    """
+    if not is_device_paired():
+        return [{"error": "WhatsApp is not linked yet. Please run 'python pair.py' in a terminal to scan the QR code."}]
+
+    try:
+        def _fetch():
+            with sqlite3.connect(DB_PATH) as con:
+                cur = con.cursor()
+                if query:
+                    like_q = f"%{query}%"
+                    cur.execute("""
+                        SELECT their_jid, first_name, full_name, push_name, business_name
+                        FROM whatsmeow_contacts
+                        WHERE full_name LIKE ? OR push_name LIKE ? OR business_name LIKE ? OR their_jid LIKE ?
+                        ORDER BY COALESCE(NULLIF(full_name, ''), NULLIF(push_name, ''), business_name) COLLATE NOCASE ASC
+                        LIMIT ?;
+                    """, (like_q, like_q, like_q, like_q, limit))
+                else:
+                    cur.execute("""
+                        SELECT their_jid, first_name, full_name, push_name, business_name
+                        FROM whatsmeow_contacts
+                        WHERE (full_name != '' OR push_name IS NOT NULL OR business_name IS NOT NULL)
+                        ORDER BY COALESCE(NULLIF(full_name, ''), NULLIF(push_name, ''), business_name) COLLATE NOCASE ASC
+                        LIMIT ?;
+                    """, (limit,))
+                rows = cur.fetchall()
+                results = []
+                for their_jid, first_name, full_name, push_name, business_name in rows:
+                    phone = their_jid.split("@")[0] if their_jid else ""
+                    name = full_name or push_name or business_name or first_name or phone
+                    results.append({
+                        "name": name,
+                        "phone_number": f"+{phone}" if phone else "",
+                        "jid": their_jid,
+                        "push_name": push_name,
+                        "business_name": business_name,
+                    })
+                return results
+
+        return await asyncio.to_thread(_fetch)
+    except Exception as e:
+        logger.error("Error listing WhatsApp contacts: %s", e)
+        return [{"error": str(e)}]
+
+
+@mcp.tool()
+async def whatsapp_get_group_members(group_jid: str) -> Dict[str, Any]:
+    """
+    Retrieves all participants of a WhatsApp group, resolving their real phone numbers, names, and admin roles.
+    group_jid: The group JID (e.g. '120363424593372951@g.us').
+    """
+    err = _check_connection()
+    if err:
+        return err
+
+    try:
+        jid = _resolve_jid(group_jid)
+        info = await asyncio.to_thread(client.get_group_info, jid)
+
+        def _resolve_members():
+            with sqlite3.connect(DB_PATH) as con:
+                cur = con.cursor()
+                members = []
+                for p in info.Participants:
+                    jid_user = getattr(p.JID, "User", "")
+                    lid_user = getattr(p.LID, "User", "")
+
+                    phone = ""
+                    # Check LID mapping in local database
+                    if lid_user:
+                        row = cur.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?;", (lid_user,)).fetchone()
+                        if row:
+                            phone = row[0]
+
+                    # Fallback to JID user if it's already a standard phone number
+                    if not phone and jid_user and len(jid_user) <= 15:
+                        phone = jid_user
+
+                    # Lookup saved contact name if available
+                    name = ""
+                    if phone:
+                        row_c = cur.execute(
+                            "SELECT full_name, push_name, business_name FROM whatsmeow_contacts WHERE their_jid = ?;",
+                            (f"{phone}@s.whatsapp.net",)
+                        ).fetchone()
+                        if row_c:
+                            name = row_c[0] or row_c[1] or row_c[2] or ""
+
+                    members.append({
+                        "phone_number": f"+{phone}" if phone else None,
+                        "name": name or "Unknown",
+                        "is_admin": bool(p.IsAdmin),
+                        "is_super_admin": bool(p.IsSuperAdmin),
+                        "jid": f"{jid_user}@s.whatsapp.net" if jid_user else None,
+                        "lid": f"{lid_user}@lid" if lid_user else None,
+                    })
+                return members
+
+        resolved_members = await asyncio.to_thread(_resolve_members)
+        group_name = getattr(info.GroupName, "Name", "Unnamed Group") if info.GroupName else "Unnamed Group"
+        return {
+            "group_name": group_name,
+            "group_jid": f"{jid.User}@{jid.Server}",
+            "member_count": len(resolved_members),
+            "members": resolved_members,
+        }
+    except Exception as e:
+        logger.error("Error retrieving group members: %s", e)
+        return {"error": str(e)}
+
+
 # ---------------------------------------------------------
 # Main Server Runner
 # ---------------------------------------------------------
 
 async def main():
-    # Start WhatsApp client in background thread
-    t = threading.Thread(target=_start_whatsapp_thread, daemon=True)
-    t.start()
+    async def _launch_whatsapp():
+        # Allow FastMCP's stdio_server to claim and divert fd 1 (stdout) to fd 2 (stderr)
+        # before neonize's Go runtime prints anything to stdout
+        await asyncio.sleep(0.5)
+        t = threading.Thread(target=_start_whatsapp_thread, daemon=True)
+        t.start()
+
+    asyncio.create_task(_launch_whatsapp())
 
     logger.info("Starting WhatsApp MCP stdio transport...")
     await mcp.run_stdio_async()

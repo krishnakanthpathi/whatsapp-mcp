@@ -16,22 +16,22 @@ DB_PATH = str(Path(__file__).parent / "whatsapp.sqlite3")
 client = NewClient(DB_PATH)
 
 
-@client.event(QREv)
-def on_qr(_: NewClient, qr_ev: QREv):
-    if qr_ev.Codes:
-        code = qr_ev.Codes[0]
-        qr = segno.make(code)
-        print("\n" + "=" * 50)
-        print("  SCAN THIS QR CODE IN WHATSAPP")
-        print("  WhatsApp > Settings > Linked Devices > Link a Device")
-        print("=" * 50 + "\n")
-        qr.terminal(compact=True)
-        print("\nWaiting for you to scan...")
+@client.event.qr
+def on_qr(_: NewClient, data_qr: bytes):
+    qr = segno.make_qr(data_qr)
+    print("\n" + "=" * 50)
+    print("  SCAN THIS QR CODE IN WHATSAPP")
+    print("  WhatsApp > Settings > Linked Devices > Link a Device")
+    print("=" * 50 + "\n")
+    qr.terminal(compact=True)
+    qr.save("qr.png", scale=5)
+    print("\n[Optional] Saved QR image to qr.png if terminal scan has contrast/line-height issues.")
+    print("Waiting for you to scan...")
 
 
 @client.event(PairStatusEv)
 def on_pair_status(_: NewClient, status: PairStatusEv):
-    print(f"\n[Pairing Status] ID: {status.ID}, Code: {status.BusinessName or status.PlatformId}")
+    print(f"\n[Pairing Status] ID: {status.ID}, Business: {getattr(status, 'BusinessName', '')}")
 
 
 @client.event(ConnectedEv)
