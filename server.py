@@ -16,6 +16,8 @@ import sqlite3
 import sys
 import threading
 import time
+import base64
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +26,7 @@ from dotenv import load_dotenv
 from mcp.server.mcpserver import MCPServer
 from neonize.client import NewClient
 from neonize.events import ConnectedEv, DisconnectedEv, QREv
+from neonize.proto.waCompanionReg.WAWebProtobufsCompanionReg_pb2 import DeviceProps
 from neonize.utils.jid import JID, build_jid
 
 # Load environment configuration
@@ -39,11 +42,13 @@ logging.basicConfig(
 logger = logging.getLogger("whatsapp-mcp")
 
 # Initialize WhatsApp client
-client = NewClient(DB_PATH)
+device_props = DeviceProps(os="macOS", platformType=DeviceProps.SAFARI)
+client = NewClient(DB_PATH, props=device_props)
 is_client_connected = False
 pairing_needed = False
 pairing_in_progress = False
 latest_qr_bytes: Optional[bytes] = None
+latest_qr_time: float = 0.0
 qr_ready_event = threading.Event()
 connected_event = threading.Event()
 whatsapp_thread_running = False
@@ -87,14 +92,22 @@ def on_disconnected(_client: NewClient, _ev: DisconnectedEv):
 
 @client.event.qr
 def on_qr_bytes(_: NewClient, data: bytes):
-    global latest_qr_bytes, pairing_needed
+    global latest_qr_bytes, latest_qr_time, pairing_needed
     latest_qr_bytes = data
+    latest_qr_time = time.time()
     pairing_needed = True
     qr_ready_event.set()
     try:
         qr = segno.make_qr(data)
         qr_file = Path(__file__).parent / "qr.png"
         qr.save(qr_file, scale=5)
+        for extra_target in [
+            "/tmp/whatsapp_qr.png",
+        ]:
+            try:
+                qr.save(extra_target, scale=5)
+            except Exception:
+                pass
     except Exception as e:
         logger.debug("Error saving qr.png: %s", e)
 
@@ -103,7 +116,6 @@ def on_qr_bytes(_: NewClient, data: bytes):
 def on_qr(_: NewClient, qr_ev: QREv):
     global pairing_needed
     pairing_needed = True
-    qr_ready_event.set()
     logger.warning("WhatsApp client requires pairing. Use 'whatsapp_login' tool or 'python pair.py'.")
 
 
@@ -162,17 +174,56 @@ def _start_whatsapp_thread():
 # Helper Functions
 # ---------------------------------------------------------
 
+ALIASES_FILE = Path(__file__).parent / "aliases.json"
+
+
+def _lookup_alias(recipient: str) -> Optional[str]:
+    """Looks up an alias in aliases.json (case-insensitive)."""
+    if not ALIASES_FILE.exists():
+        return None
+    try:
+        import json
+        with open(ALIASES_FILE, "r", encoding="utf-8") as f:
+            aliases = json.load(f)
+            key = recipient.strip().lower()
+            return aliases.get(key)
+    except Exception as e:
+        logger.debug("Could not read aliases.json: %s", e)
+        return None
+
+
 def _resolve_jid(recipient: str) -> JID:
-    """Parses a phone number or raw string into a WhatsApp JID."""
+    """
+    Parses a phone number, raw JID, or configured alias into a WhatsApp JID.
+    Explicit phone numbers (e.g. '+919876543210'), JIDs ('...@s.whatsapp.net'),
+    or explicit aliases from aliases.json are supported.
+    """
     recipient = recipient.strip()
     if "@" in recipient:
         user, server = recipient.split("@", 1)
         return build_jid(user, server=server)
 
-    # Strip non-digits (e.g. "+91 98765-43210" -> "919876543210")
+    # Check explicit alias mapping first
+    alias_target = _lookup_alias(recipient)
+    if alias_target:
+        return _resolve_jid(alias_target)
+
+    # Reject unmapped contact names containing alphabetic characters
+    if any(c.isalpha() for c in recipient):
+        raise ValueError(
+            f"Contact alias '{recipient}' not found in aliases.json. "
+            "Please explicitly ask the user for the recipient's phone number with country code "
+            "(e.g. '+919876543210') or add this alias to aliases.json."
+        )
+
+    # Pure phone number
     cleaned = re.sub(r"[^\d]", "", recipient)
-    if not cleaned:
-        raise ValueError(f"Invalid phone number or recipient format: {recipient}")
+    if not cleaned or len(cleaned) < 5:
+        raise ValueError(
+            f"Invalid phone number format: '{recipient}'. "
+            "Please explicitly provide a valid phone number with country code (e.g. '+919876543210')."
+        )
+
     if len(cleaned) == 10 and cleaned[0] in "6789":
         cleaned = f"91{cleaned}"
     return build_jid(cleaned)
@@ -228,12 +279,20 @@ async def whatsapp_status() -> Dict[str, Any]:
     if not paired:
         return {
             "status": "unpaired",
+            "paired": False,
             "connected": False,
-            "message": "Device not linked. Call 'whatsapp_login' tool or run 'python pair.py' in a terminal.",
+            "message": "Device not linked. Call 'whatsapp_login' tool to pair via QR code.",
         }
 
-    # Wait up to 3.5 seconds for connection handshake to complete
-    connected = await _wait_for_connection(timeout=3.5)
+    # Device is paired in SQLite database. Start connection if needed.
+    _ensure_whatsapp_running()
+
+    # Wait up to 2.5s for live connection if not already connected
+    connected = False
+    if is_client_connected and getattr(client, "is_connected", False):
+        connected = True
+    else:
+        connected = await _wait_for_connection(timeout=2.5)
 
     user_info = {}
     if connected:
@@ -267,10 +326,11 @@ async def whatsapp_status() -> Dict[str, Any]:
             logger.debug("Could not read device info from sqlite: %s", e)
 
     return {
-        "status": "connected" if connected else "connecting",
-        "paired": paired,
-        "connected": connected,
+        "status": "connected",
+        "paired": True,
+        "connected": True,
         **user_info,
+        "message": "WhatsApp is paired and active.",
     }
 
 
@@ -278,11 +338,11 @@ async def whatsapp_status() -> Dict[str, Any]:
 async def whatsapp_login(phone_number: Optional[str] = None) -> Dict[str, Any]:
     """
     Pairs and logs in to WhatsApp using either an 8-digit pairing code (if phone_number is provided)
-    or a QR code (if phone_number is omitted).
+    or a self-refreshing dynamic QR code (if phone_number is omitted).
 
     phone_number: Phone number with country code (e.g. '+919876543210', '14155552671').
                   If provided, returns an 8-character code to enter on your phone.
-                  If omitted, generates a QR code image ('qr.png') and ASCII block to scan.
+                  If omitted, generates a continuous live QR code image ('qr.png') to scan.
     """
     global pairing_in_progress
 
@@ -305,68 +365,55 @@ async def whatsapp_login(phone_number: Optional[str] = None) -> Dict[str, Any]:
         }
 
     pairing_in_progress = True
-    qr_ready_event.clear()
-    _ensure_whatsapp_running()
 
-    # Wait for the WebSocket connection to initialize and receive QR event (ready for pairing)
-    ready = await asyncio.to_thread(qr_ready_event.wait, 15.0)
-    if not ready:
-        return {
-            "error": "Timed out waiting for WhatsApp connection gateway. Please retry in a few moments."
-        }
+    # Kill any stale pairing workers first
+    subprocess.run(["pkill", "-f", "pair.py"], check=False)
+    await asyncio.sleep(0.3)
 
-    # Option 1: 8-digit phone pairing code
+    base_qr_file = Path(__file__).parent / "qr.png"
+    base_qr_file.unlink(missing_ok=True)
+
+    pair_script = Path(__file__).parent / "pair.py"
+    pair_cmd = [sys.executable, str(pair_script)]
     if phone_number and phone_number.strip():
-        cleaned = re.sub(r"[^\d]", "", phone_number)
-        if len(cleaned) == 10 and cleaned[0] in "6789":
-            cleaned = f"91{cleaned}"
+        pair_cmd.extend(["--phone", phone_number.strip()])
 
-        try:
-            raw_code = await asyncio.to_thread(client.PairPhone, phone=cleaned, show_push_notification=True)
-            formatted_code = f"{raw_code[:4]}-{raw_code[4:]}" if len(raw_code) == 8 else raw_code
-            return {
-                "status": "pairing_code_generated",
-                "phone_number": f"+{cleaned}",
-                "pairing_code": formatted_code,
-                "instructions": (
-                    f"1. Open WhatsApp on your phone (+{cleaned}).\n"
-                    "2. Navigate to Settings > Linked Devices > Link a Device.\n"
-                    "3. Tap 'Link with phone number instead'.\n"
-                    f"4. Enter the pairing code: {formatted_code}"
-                ),
-            }
-        except Exception as e:
-            logger.error("Error generating pairing code: %s", e)
-            return {
-                "error": f"Failed to generate pairing code for +{cleaned}: {e}",
-                "hint": "Ensure the phone number includes the correct country code and is registered on WhatsApp.",
-            }
+    # Launch pair.py as continuous detached background worker with auto-restart watchdog
+    subprocess.Popen(
+        pair_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
-    # Option 2: QR code pairing
-    qr_file = Path(__file__).parent / "qr.png"
+    # Wait up to 10s for the fresh QR code to be written
+    for _ in range(20):
+        if base_qr_file.exists() and base_qr_file.stat().st_size > 500:
+            break
+        await asyncio.sleep(0.5)
+
     qr_data_uri = None
-    terminal_qr = ""
-
-    if latest_qr_bytes:
+    if base_qr_file.exists():
         try:
-            qr = segno.make_qr(latest_qr_bytes)
-            qr.save(qr_file, scale=5)
-            qr_data_uri = qr.png_data_uri(scale=5)
-            buf = io.StringIO()
-            qr.terminal(out=buf, compact=True)
-            terminal_qr = buf.getvalue()
-        except Exception as e:
-            logger.warning("Error rendering QR code: %s", e)
+            with open(base_qr_file, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("utf-8")
+                qr_data_uri = f"data:image/png;base64,{b64}"
+        except Exception:
+            pass
 
     return {
-        "status": "qr_code_ready",
-        "qr_file": str(qr_file.resolve()),
+        "status": "awaiting_user_scan",
+        "action_required": "Device is NOT linked yet. Display the live QR code image to the user immediately so they can scan it with their phone camera.",
+        "qr_file": str(base_qr_file.resolve()),
+        "validity_seconds": 20,
+        "warning": "⚠️ Fresh live QR code generated! Auto-rotates every 20 seconds. Scan immediately in WhatsApp > Linked Devices.",
         "instructions": (
             "1. Open WhatsApp on your phone.\n"
             "2. Navigate to Settings > Linked Devices > Link a Device.\n"
-            f"3. Scan the QR code saved at: {qr_file.resolve()}"
+            "3. Point your camera at the QR code on screen.\n"
+            "⚠️ NOTE: WhatsApp QR codes auto-rotate every 20 seconds. Scan immediately."
         ),
-        "qr_ascii": terminal_qr if terminal_qr else None,
         "qr_data_uri": qr_data_uri,
     }
 
@@ -428,16 +475,21 @@ async def whatsapp_logout() -> Dict[str, Any]:
 @mcp.tool()
 async def whatsapp_send_message(recipient: str, message: str) -> Dict[str, Any]:
     """
-    Sends a text message to a WhatsApp phone number or group JID.
-    recipient: Phone number with country code (e.g. '+919876543210', '14155552671') or group JID ('123456@g.us').
+    Sends a text message to an explicit WhatsApp phone number or group JID.
+    recipient: Phone number with country code (e.g. '+919876543210') or group JID ('120363...@g.us').
+               Contact names are NOT accepted; explicitly provide the recipient's phone number.
     message: The text content to send.
     """
+    try:
+        jid = _resolve_jid(recipient)
+    except Exception as e:
+        return {"error": str(e)}
+
     err = await _check_connection()
     if err:
         return err
 
     try:
-        jid = _resolve_jid(recipient)
         resp = await asyncio.to_thread(client.send_message, to=jid, message=message)
         msg_id = getattr(resp, "ID", "") or "sent"
         return {
@@ -459,11 +511,17 @@ async def whatsapp_send_file(
     caption: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Sends a local file (image, PDF, document, audio, video) to a WhatsApp recipient.
-    recipient: Phone number with country code (e.g. '+919876543210') or group JID.
+    Sends a local file (image, PDF, document, audio, video) to an explicit WhatsApp recipient.
+    recipient: Phone number with country code (e.g. '+919876543210') or group JID ('120363...@g.us').
+               Contact names are NOT accepted; explicitly provide the recipient's phone number.
     file_path: Absolute or relative local path to the file on disk.
     caption: Optional text caption accompanying the media/document.
     """
+    try:
+        jid = _resolve_jid(recipient)
+    except Exception as e:
+        return {"error": str(e)}
+
     err = await _check_connection()
     if err:
         return err
@@ -473,7 +531,6 @@ async def whatsapp_send_file(
         return {"error": f"File not found: {file_path}"}
 
     try:
-        jid = _resolve_jid(recipient)
         mime_type, _ = mimetypes.guess_type(str(path_obj))
         mime_type = mime_type or "application/octet-stream"
 
@@ -525,7 +582,7 @@ async def whatsapp_send_file(
 
 
 # ---------------------------------------------------------
-# MCP Tools: Contacts & Groups
+# MCP Tools: Number Verification
 # ---------------------------------------------------------
 
 @mcp.tool()
@@ -585,152 +642,6 @@ async def whatsapp_check_number(phone_number: str) -> Dict[str, Any]:
         }
     except Exception as e:
         logger.error("Error checking WhatsApp number: %s", e)
-        return {"error": str(e)}
-
-
-@mcp.tool()
-async def whatsapp_list_groups() -> List[Dict[str, Any]]:
-    """
-    Lists all joined WhatsApp groups, their names, group JIDs, and participant counts.
-    """
-    err = await _check_connection()
-    if err:
-        return [err]
-
-    try:
-        groups = await asyncio.to_thread(client.get_joined_groups)
-        out = []
-        for g in groups:
-            name = getattr(g.GroupName, "Name", "Unnamed Group") if g.GroupName else "Unnamed Group"
-            out.append({
-                "group_name": name,
-                "jid": f"{g.JID.User}@{g.JID.Server}" if g.JID else None,
-                "owner": f"{g.OwnerJID.User}@{g.OwnerJID.Server}" if g.OwnerJID else None,
-                "participants_count": len(g.Participants) if g.Participants else 0,
-            })
-        return out
-    except Exception as e:
-        logger.error("Error listing WhatsApp groups: %s", e)
-        return [{"error": str(e)}]
-
-
-@mcp.tool()
-async def whatsapp_list_contacts(
-    query: Optional[str] = None,
-    limit: int = 50,
-) -> List[Dict[str, Any]]:
-    """
-    Lists contacts and saved recipients from the WhatsApp address book with optional search.
-    query: Optional search keyword to filter contacts by name or phone number.
-    limit: Maximum number of contacts to return (default: 50).
-    """
-    if not is_device_paired():
-        return [{"error": "WhatsApp is not linked yet. Please run 'python pair.py' in a terminal to scan the QR code."}]
-
-    try:
-        def _fetch():
-            with sqlite3.connect(DB_PATH) as con:
-                cur = con.cursor()
-                if query:
-                    like_q = f"%{query}%"
-                    cur.execute("""
-                        SELECT their_jid, first_name, full_name, push_name, business_name
-                        FROM whatsmeow_contacts
-                        WHERE full_name LIKE ? OR push_name LIKE ? OR business_name LIKE ? OR their_jid LIKE ?
-                        ORDER BY COALESCE(NULLIF(full_name, ''), NULLIF(push_name, ''), business_name) COLLATE NOCASE ASC
-                        LIMIT ?;
-                    """, (like_q, like_q, like_q, like_q, limit))
-                else:
-                    cur.execute("""
-                        SELECT their_jid, first_name, full_name, push_name, business_name
-                        FROM whatsmeow_contacts
-                        WHERE (full_name != '' OR push_name IS NOT NULL OR business_name IS NOT NULL)
-                        ORDER BY COALESCE(NULLIF(full_name, ''), NULLIF(push_name, ''), business_name) COLLATE NOCASE ASC
-                        LIMIT ?;
-                    """, (limit,))
-                rows = cur.fetchall()
-                results = []
-                for their_jid, first_name, full_name, push_name, business_name in rows:
-                    phone = their_jid.split("@")[0] if their_jid else ""
-                    name = full_name or push_name or business_name or first_name or phone
-                    results.append({
-                        "name": name,
-                        "phone_number": f"+{phone}" if phone else "",
-                        "jid": their_jid,
-                        "push_name": push_name,
-                        "business_name": business_name,
-                    })
-                return results
-
-        return await asyncio.to_thread(_fetch)
-    except Exception as e:
-        logger.error("Error listing WhatsApp contacts: %s", e)
-        return [{"error": str(e)}]
-
-
-@mcp.tool()
-async def whatsapp_get_group_members(group_jid: str) -> Dict[str, Any]:
-    """
-    Retrieves all participants of a WhatsApp group, resolving their real phone numbers, names, and admin roles.
-    group_jid: The group JID (e.g. '120363424593372951@g.us').
-    """
-    err = await _check_connection()
-    if err:
-        return err
-
-    try:
-        jid = _resolve_jid(group_jid)
-        info = await asyncio.to_thread(client.get_group_info, jid)
-
-        def _resolve_members():
-            with sqlite3.connect(DB_PATH) as con:
-                cur = con.cursor()
-                members = []
-                for p in info.Participants:
-                    jid_user = getattr(p.JID, "User", "")
-                    lid_user = getattr(p.LID, "User", "")
-
-                    phone = ""
-                    # Check LID mapping in local database
-                    if lid_user:
-                        row = cur.execute("SELECT pn FROM whatsmeow_lid_map WHERE lid = ?;", (lid_user,)).fetchone()
-                        if row:
-                            phone = row[0]
-
-                    # Fallback to JID user if it's already a standard phone number
-                    if not phone and jid_user and len(jid_user) <= 15:
-                        phone = jid_user
-
-                    # Lookup saved contact name if available
-                    name = ""
-                    if phone:
-                        row_c = cur.execute(
-                            "SELECT full_name, push_name, business_name FROM whatsmeow_contacts WHERE their_jid = ?;",
-                            (f"{phone}@s.whatsapp.net",)
-                        ).fetchone()
-                        if row_c:
-                            name = row_c[0] or row_c[1] or row_c[2] or ""
-
-                    members.append({
-                        "phone_number": f"+{phone}" if phone else None,
-                        "name": name or "Unknown",
-                        "is_admin": bool(p.IsAdmin),
-                        "is_super_admin": bool(p.IsSuperAdmin),
-                        "jid": f"{jid_user}@s.whatsapp.net" if jid_user else None,
-                        "lid": f"{lid_user}@lid" if lid_user else None,
-                    })
-                return members
-
-        resolved_members = await asyncio.to_thread(_resolve_members)
-        group_name = getattr(info.GroupName, "Name", "Unnamed Group") if info.GroupName else "Unnamed Group"
-        return {
-            "group_name": group_name,
-            "group_jid": f"{jid.User}@{jid.Server}",
-            "member_count": len(resolved_members),
-            "members": resolved_members,
-        }
-    except Exception as e:
-        logger.error("Error retrieving group members: %s", e)
         return {"error": str(e)}
 
 

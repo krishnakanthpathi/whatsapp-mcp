@@ -5,3 +5,7 @@ __pycache__/
 *.pyc
 .DS_Store
 *.png
+allowed_contacts.json
+test_allowed_contacts.json
+aliases.json
+
