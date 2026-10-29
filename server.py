@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -177,19 +178,30 @@ def _start_whatsapp_thread():
 ALIASES_FILE = Path(__file__).parent / "aliases.json"
 
 
-def _lookup_alias(recipient: str) -> Optional[str]:
-    """Looks up an alias in aliases.json (case-insensitive)."""
+def _read_aliases() -> Dict[str, str]:
+    """Reads all aliases from aliases.json safely."""
     if not ALIASES_FILE.exists():
-        return None
+        return {}
     try:
-        import json
         with open(ALIASES_FILE, "r", encoding="utf-8") as f:
-            aliases = json.load(f)
-            key = recipient.strip().lower()
-            return aliases.get(key)
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
     except Exception as e:
         logger.debug("Could not read aliases.json: %s", e)
-        return None
+    return {}
+
+
+def _write_aliases(aliases: Dict[str, str]) -> None:
+    """Writes all aliases to aliases.json formatted with indent."""
+    with open(ALIASES_FILE, "w", encoding="utf-8") as f:
+        json.dump(aliases, f, indent=2, ensure_ascii=False)
+
+
+def _lookup_alias(recipient: str) -> Optional[str]:
+    """Looks up an alias in aliases.json (case-insensitive)."""
+    aliases = _read_aliases()
+    return aliases.get(recipient.strip().lower())
 
 
 def _resolve_jid(recipient: str) -> JID:
@@ -643,6 +655,75 @@ async def whatsapp_check_number(phone_number: str) -> Dict[str, Any]:
     except Exception as e:
         logger.error("Error checking WhatsApp number: %s", e)
         return {"error": str(e)}
+
+
+@mcp.tool()
+async def whatsapp_set_alias(name: str, phone_number: str) -> Dict[str, Any]:
+    """
+    Saves or updates a contact alias mapping a friendly name to a phone number or WhatsApp JID.
+    name: The friendly contact name (e.g. 'dad', 'Rahul', 'Alice').
+    phone_number: The recipient phone number with country code (e.g. '+919876543210') or group JID (e.g. '12345@g.us').
+    """
+    cleaned_name = name.strip()
+    if not cleaned_name:
+        return {"error": "Contact name cannot be empty."}
+
+    # Validate phone number / JID format
+    try:
+        resolved = _resolve_jid(phone_number)
+        canonical = f"+{resolved.User}" if resolved.Server == "s.whatsapp.net" else f"{resolved.User}@{resolved.Server}"
+    except Exception as e:
+        return {"error": f"Invalid phone number or JID: {e}"}
+
+    aliases = _read_aliases()
+    key = cleaned_name.lower()
+    previous = aliases.get(key)
+    aliases[key] = canonical
+    _write_aliases(aliases)
+
+    return {
+        "status": "success",
+        "name": cleaned_name,
+        "phone_number": canonical,
+        "message": f"Saved alias '{cleaned_name}' -> '{canonical}'." + (f" (Updated from '{previous}')" if previous else ""),
+    }
+
+
+@mcp.tool()
+async def whatsapp_list_aliases() -> Dict[str, Any]:
+    """
+    Lists all saved contact aliases and their mapped phone numbers/JIDs.
+    """
+    aliases = _read_aliases()
+    return {
+        "count": len(aliases),
+        "aliases": aliases,
+    }
+
+
+@mcp.tool()
+async def whatsapp_delete_alias(name: str) -> Dict[str, Any]:
+    """
+    Deletes a saved contact alias.
+    name: The contact name or alias to remove (case-insensitive).
+    """
+    cleaned_name = name.strip()
+    key = cleaned_name.lower()
+    aliases = _read_aliases()
+    if key not in aliases:
+        return {
+            "status": "not_found",
+            "message": f"Alias '{cleaned_name}' was not found in aliases.json.",
+        }
+
+    removed_val = aliases.pop(key)
+    _write_aliases(aliases)
+    return {
+        "status": "success",
+        "name": cleaned_name,
+        "removed_phone_number": removed_val,
+        "message": f"Deleted alias '{cleaned_name}' (was '{removed_val}').",
+    }
 
 
 # ---------------------------------------------------------

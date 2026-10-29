@@ -1,12 +1,21 @@
 """
-Unit tests for WhatsApp MCP recipient resolution.
+Unit tests for WhatsApp MCP recipient resolution and alias management.
 Verifies that explicit phone numbers, group JIDs, and configured aliases resolve correctly,
-while unknown contact names are cleanly rejected with actionable prompts.
+and tests setting, listing, and deleting aliases dynamically.
 """
 
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
-from server import _resolve_jid
+
+from server import (
+    _resolve_jid,
+    whatsapp_set_alias,
+    whatsapp_list_aliases,
+    whatsapp_delete_alias,
+)
 
 
 class TestRecipientResolution(unittest.TestCase):
@@ -61,6 +70,53 @@ class TestRecipientResolution(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             _resolve_jid("123")
         self.assertIn("Invalid phone number format", str(ctx.exception))
+
+
+class TestAliasManagement(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.temp_file = Path(self.temp_dir.name) / "aliases.json"
+        self.patcher = patch("server.ALIASES_FILE", self.temp_file)
+        self.patcher.start()
+
+    async def asyncTearDown(self):
+        self.patcher.stop()
+        self.temp_dir.cleanup()
+
+    async def test_set_and_list_alias(self):
+        res = await whatsapp_set_alias("Rahul", "+919876543210")
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["phone_number"], "+919876543210")
+
+        list_res = await whatsapp_list_aliases()
+        self.assertEqual(list_res["count"], 1)
+        self.assertEqual(list_res["aliases"]["rahul"], "+919876543210")
+
+        # Resolve through recipient resolver
+        jid = _resolve_jid("Rahul")
+        self.assertEqual(jid.User, "919876543210")
+
+    async def test_set_alias_with_10_digit_number(self):
+        res = await whatsapp_set_alias("dad", "9876543210")
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["phone_number"], "+919876543210")
+
+    async def test_set_alias_invalid_number(self):
+        res = await whatsapp_set_alias("test", "not_a_number")
+        self.assertIn("error", res)
+
+    async def test_delete_alias(self):
+        await whatsapp_set_alias("friend", "+919876543210")
+        del_res = await whatsapp_delete_alias("friend")
+        self.assertEqual(del_res["status"], "success")
+
+        # Confirm deleted
+        list_res = await whatsapp_list_aliases()
+        self.assertEqual(list_res["count"], 0)
+
+        # Deleting non-existent alias
+        del_res2 = await whatsapp_delete_alias("friend")
+        self.assertEqual(del_res2["status"], "not_found")
 
 
 if __name__ == "__main__":

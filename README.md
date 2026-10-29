@@ -14,7 +14,11 @@ A native Python MCP (Model Context Protocol) server for WhatsApp integration pow
    - `whatsapp_send_file`: Sends local images, PDFs, Word docs, code files, audio, and videos with optional captions.
 4. **Phone Number Verification**:
    - `whatsapp_check_number`: Verifies if an explicit phone number is registered on WhatsApp.
-   - **Explicit Addressing**: Outbound messages and files require the explicit recipient phone number with country code (e.g. `+919876543210`) or group JID. Contact names and contact/group browsing tools are omitted to prevent misrouting.
+5. **Contact & Alias Management**:
+   - `whatsapp_set_alias`: Maps a friendly contact name (e.g. `dad`, `Rahul`) to an international phone number or group JID in `aliases.json`.
+   - `whatsapp_list_aliases`: Lists all configured contact aliases and their mapped numbers.
+   - `whatsapp_delete_alias`: Removes a saved contact alias.
+   - **Addressing**: Supports raw phone numbers (`+919876543210`), group JIDs (`12345@g.us`), or saved contact aliases. Unrecognized contact names are safely rejected to prevent misrouting.
 
 ---
 
