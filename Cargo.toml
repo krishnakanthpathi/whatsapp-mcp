@@ -1,0 +1,33 @@
+[package]
+name = "tvbox-wa-bridge"
+version = "0.2.0"
+edition = "2024"
+description = "Self-hosted Rust WhatsApp bridge, local HTTP gateway, CLI, and OpenCode MCP server for tvbox"
+
+[[bin]]
+name = "tvbox-wa-bridge"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+axum = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+log = "0.4"
+env_logger = "0.11"
+mime_guess = "2.0"
+qrcode = "0.14"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "fs", "io-util"] }
+uuid = { version = "1", features = ["v4"] }
+whatsapp-rust = "0.8"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+opt-level = "s"
+codegen-units = 1

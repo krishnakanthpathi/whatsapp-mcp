@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenCode WhatsApp Bridge, Gateway, and MCP Backend (Rust)
+After=network-online.target opencode-serve.service
+Wants=network-online.target opencode-serve.service
+
+[Service]
+Type=simple
+EnvironmentFile=/home/kk/.config/opencode-wa.env
+ExecStart=/usr/local/bin/tvbox-wa-bridge serve
+Restart=on-failure
+RestartSec=5
+MemoryMax=128M
+
+[Install]
+WantedBy=default.target
