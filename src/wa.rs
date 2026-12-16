@@ -207,6 +207,54 @@ impl BridgeController {
         app.clear_local_auth()?;
         Ok(())
     }
+
+    pub async fn request_pair_code(
+        &self,
+        raw_phone: &str,
+        custom_code: Option<String>,
+    ) -> Result<String> {
+        let digits = normalize_digits(raw_phone);
+        if digits.len() < 7 {
+            return Err(anyhow!(
+                "Invalid phone number '{raw_phone}'. Include country code without '+' (e.g. 919876543210)."
+            ));
+        }
+
+        let client = self
+            .get_client()
+            .await
+            .ok_or_else(|| anyhow!("WhatsApp client is not initialized yet"))?;
+
+        if client.is_logged_in() {
+            return Err(anyhow!(
+                "Bridge is already linked; logout first before requesting a pairing code"
+            ));
+        }
+
+        let opts = PairCodeOptions {
+            phone_number: digits.clone(),
+            custom_code,
+            ..Default::default()
+        };
+
+        match client.pair_with_code(opts).await {
+            Ok(code) => {
+                info!("[WA] Generated 8-character pair code for {digits}: {code}");
+                self.app.update_status(|s| {
+                    s.state = "qr".to_string();
+                    s.pair_code = Some(code.clone());
+                    s.last_error = None;
+                });
+                Ok(code)
+            }
+            Err(err) => {
+                let msg = format!("Pair code request failed: {err}");
+                warn!("[WA] {msg}");
+                self.app.update_status(|s| s.last_error = Some(msg.clone()));
+                Err(anyhow!(msg))
+            }
+        }
+    }
 }
 
 struct ChatTask {

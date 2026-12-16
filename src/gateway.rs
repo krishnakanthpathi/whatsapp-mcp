@@ -53,6 +53,12 @@ struct MessagesQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct PairCodeBody {
+    phone: Option<String>,
+    custom_code: Option<String>,
+}
+
 pub async fn run_gateway_server(
     app: AppState,
     controller: BridgeController,
@@ -72,6 +78,7 @@ pub async fn run_gateway_server(
         .route("/messages", get(messages_handler))
         .route("/send-message", post(send_message_handler))
         .route("/send-file", post(send_file_handler))
+        .route("/pair-code", post(pair_code_handler))
         .route("/logout", post(logout_handler))
         .layer(DefaultBodyLimit::max(36 * 1024 * 1024))
         .with_state(state);
@@ -300,6 +307,45 @@ async fn send_file_handler(
                 Json(json!({ "error": err.to_string() })),
             )
                 .into_response()
+        }
+    }
+}
+
+async fn pair_code_handler(
+    State(gw): State<GatewayState>,
+    Json(body): Json<PairCodeBody>,
+) -> Response {
+    let Some(phone) = body.phone.filter(|p| !p.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Field 'phone' is required (country code + number, digits only)" })),
+        )
+            .into_response();
+    };
+
+    match gw
+        .controller
+        .request_pair_code(&phone, body.custom_code)
+        .await
+    {
+        Ok(code) => Json(json!({
+            "ok": true,
+            "pair_code": code,
+            "status": gw.app.current_status(),
+        }))
+        .into_response(),
+        Err(err) => {
+            let msg = err.to_string();
+            let status = if msg.contains("already linked") {
+                StatusCode::CONFLICT
+            } else if msg.contains("Invalid phone") {
+                StatusCode::BAD_REQUEST
+            } else if msg.contains("not initialized") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, Json(json!({ "error": msg }))).into_response()
         }
     }
 }
