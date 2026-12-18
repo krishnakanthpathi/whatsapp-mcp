@@ -34,7 +34,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "OpenCode session ID (ses_...) to enforce per-session chat lock."
+                        "description": "REQUIRED during a WhatsApp session: copy exact OpenCode session ID (ses_...) from your [WhatsApp chat=... session_id=...] prompt header to lock files strictly to that chat."
                     },
                     "as_document": {
                         "type": "boolean",
@@ -65,7 +65,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "OpenCode session ID (ses_...) to enforce per-session chat lock."
+                        "description": "REQUIRED during a WhatsApp session: copy exact OpenCode session ID (ses_...) from your [WhatsApp chat=... session_id=...] prompt header to lock messages strictly to that chat."
                     }
                 },
                 "required": ["text"],
@@ -102,7 +102,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
                     },
                     "session_id": {
                         "type": "string",
-                        "description": "Optional OpenCode session ID; locks read to that session's chat."
+                        "description": "OpenCode session ID (ses_...) to lock message reads to that session's chat."
                     },
                     "limit": {
                         "type": "integer",

@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
@@ -19,7 +19,7 @@ pub const WA_CHANNEL_PREAMBLE: &str = concat!(
     "[WhatsApp channel rule: You are replying in WhatsApp text. NEVER generate PNG/image screenshots or install packages just to render a table or list. ",
     "For tables, format them as compact Markdown tables (under 45 chars total row width using short column names/abbreviations like 4.2M or 270K) or short bullet lines. ",
     "Only call whatsapp_send_file when the user explicitly asks for an actual file. ",
-    "Always pass session_id when calling WhatsApp tools so replies stay locked to the requester's own chat.]"
+    "Always pass the exact session_id from your [WhatsApp chat=... session_id=...] prompt header when calling ANY WhatsApp tool so replies/files never leak or block when another user sends a message.]"
 );
 
 #[derive(Clone)]
@@ -345,21 +345,31 @@ impl OpenCodeClient {
             }
         };
 
+        state.mark_turn_active(&sid, sender_digits);
         let mut effective_text = build_turn_prompt(sender_digits, &sid, text, needs_preamble);
         let user_msg_id = match self.send_prompt(&sid, &effective_text).await {
             Ok(id) => id,
             Err(err) if err.status == Some(404) => {
+                state.finish_turn(&sid, None);
                 sid = self.create_session(sender_digits).await?;
                 state.set_session_for_chat(chat_key, &sid);
                 self.set_session_env(&sid, sender_digits).await;
+                state.mark_turn_active(&sid, sender_digits);
                 info!("[OC] recreated session {sid} for {chat_key} after 404");
                 needs_preamble = true;
                 effective_text = build_turn_prompt(sender_digits, &sid, text, needs_preamble);
-                self.send_prompt(&sid, &effective_text)
-                    .await
-                    .context("Failed to send prompt after session recreate")?
+                match self.send_prompt(&sid, &effective_text).await {
+                    Ok(id) => id,
+                    Err(e) => {
+                        state.finish_turn(&sid, None);
+                        return Err(anyhow!("Failed to send prompt after session recreate: {e}"));
+                    }
+                }
             }
-            Err(err) => return Err(anyhow!("{err}")),
+            Err(err) => {
+                state.finish_turn(&sid, None);
+                return Err(anyhow!("{err}"));
+            }
         };
 
         state.begin_turn(crate::state::PendingTurn {

@@ -1,5 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -12,6 +13,7 @@ use whatsapp_rust::features::PresencePolicy;
 use whatsapp_rust::media::{self, AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
+use whatsapp_rust::send::{SendOptions, SendRequest};
 use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::JidExt;
@@ -88,11 +90,9 @@ impl BridgeController {
             return Ok(());
         }
         for chunk in chunk_text(&formatted, 3800) {
-            let sent = client
-                .send_message(jid.clone(), wa::Message::text(&chunk))
+            send_message_tracked(&client, &self.app, jid.clone(), wa::Message::text(&chunk))
                 .await
                 .map_err(|e| anyhow!("WhatsApp send_message failed: {e}"))?;
-            self.app.record_sent_id(sent.message_id.as_str());
         }
 
         self.app.append_message_log(LoggedMessage {
@@ -173,11 +173,9 @@ impl BridgeController {
             ("document", media::document_message(upload, opts))
         };
 
-        let sent = client
-            .send_message(jid, msg)
+        send_message_tracked(&client, &self.app, jid, msg)
             .await
             .map_err(|e| anyhow!("WhatsApp media send failed: {e}"))?;
-        self.app.record_sent_id(sent.message_id.as_str());
 
         self.app.append_message_log(LoggedMessage {
             ts: Utc::now().to_rfc3339(),
@@ -257,6 +255,24 @@ impl BridgeController {
     }
 }
 
+async fn send_message_tracked(
+    client: &Client,
+    app: &AppState,
+    jid: Jid,
+    msg: wa::Message,
+) -> Result<String> {
+    let msg_id = client.generate_message_id();
+    app.record_sent_id(msg_id.as_ref());
+    let sent = client
+        .send(
+            SendRequest::new(&jid, msg)
+                .with_options(SendOptions::default().with_message_id(msg_id)),
+        )
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(sent.message_id.as_str().to_string())
+}
+
 struct ChatTask {
     chat_key: String,
     digits: String,
@@ -290,6 +306,7 @@ pub async fn run_serve(config: Config) -> Result<()> {
     let controller = BridgeController::new(app.clone());
     let opencode = OpenCodeClient::new(app.config.clone());
     let started_at_unix = now_unix_secs();
+    let recovered_once = Arc::new(AtomicBool::new(false));
     let chat_queues: ChatQueues = Arc::new(Mutex::new(HashMap::new()));
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(4);
@@ -325,6 +342,7 @@ pub async fn run_serve(config: Config) -> Result<()> {
     let oc_ev = opencode.clone();
     let queues_ev = chat_queues.clone();
     let shutdown_ev = shutdown_tx.clone();
+    let recovered_ev = recovered_once.clone();
 
     let bot = build_bot(store)
         .on_event_for(
@@ -347,6 +365,7 @@ pub async fn run_serve(config: Config) -> Result<()> {
                 let oc = oc_ev.clone();
                 let queues = queues_ev.clone();
                 let sd_tx = shutdown_ev.clone();
+                let recovered = recovered_ev.clone();
                 async move {
                     handle_serve_event(
                         &event,
@@ -356,6 +375,7 @@ pub async fn run_serve(config: Config) -> Result<()> {
                         &oc,
                         &queues,
                         &sd_tx,
+                        &recovered,
                         started_at_unix,
                     )
                     .await;
@@ -611,6 +631,7 @@ async fn handle_serve_event(
     oc: &OpenCodeClient,
     queues: &ChatQueues,
     shutdown_tx: &mpsc::Sender<()>,
+    recovered_once: &AtomicBool,
     started_at_unix: i64,
 ) {
     match event {
@@ -633,6 +654,10 @@ async fn handle_serve_event(
         }
         Event::Connected(_) => {
             ctrl.set_client(client.clone()).await;
+            let own_pn = client.pn().map(|j| normalize_digits(&j.to_string())).filter(|s| !s.is_empty());
+            let own_lid = client.lid().map(|j| normalize_digits(&j.to_string())).filter(|s| !s.is_empty());
+            app.sanitize_reply_jids(own_pn.as_deref(), own_lid.as_deref());
+
             let user_str = client
                 .pn()
                 .map(|j| j.to_string())
@@ -647,13 +672,15 @@ async fn handle_serve_event(
                 s.last_error = None;
             });
 
-            // Recover any OpenCode reply that finished while the bridge restarted.
-            let rec_app = app.clone();
-            let rec_ctrl = ctrl.clone();
-            let rec_oc = oc.clone();
-            tokio::spawn(async move {
-                recover_pending_turns(&rec_app, &rec_ctrl, &rec_oc).await;
-            });
+            // Recover any OpenCode reply that finished while the bridge restarted (boot once only).
+            if !recovered_once.swap(true, Ordering::AcqRel) {
+                let rec_app = app.clone();
+                let rec_ctrl = ctrl.clone();
+                let rec_oc = oc.clone();
+                tokio::spawn(async move {
+                    recover_pending_turns(&rec_app, &rec_ctrl, &rec_oc).await;
+                });
+            }
         }
         Event::Disconnected(disc) => {
             warn!("[WA] Disconnected: {:?}", disc.reason);
@@ -754,39 +781,55 @@ async fn handle_inbound_message(
         .map(|j| normalize_digits(&j.to_string()))
         .unwrap_or_default();
 
-    let (sender_digits, chat_key) = resolve_sender(client, src).await;
-    let raw_chat_digits = normalize_digits(&src.chat.to_string());
-    let resolved_chat_digits = resolve_jid_digits(client, &src.chat, src.recipient_alt.as_ref()).await;
+    let chat_digits = resolve_jid_digits(client, &src.chat, src.recipient_alt.as_ref()).await;
+    let sender_digits = if src.is_from_me {
+        String::new()
+    } else {
+        let s = resolve_jid_digits(client, &src.sender, src.sender_alt.as_ref()).await;
+        if s.is_empty() { chat_digits.clone() } else { s }
+    };
+    let recipient_digits = match src.recipient.as_ref() {
+        Some(r) => Some(resolve_jid_digits(client, r, src.recipient_alt.as_ref()).await),
+        None => None,
+    };
 
-    let is_self_chat = src.is_from_me
-        && ((!own_pn.is_empty() && (resolved_chat_digits == own_pn || sender_digits == own_pn))
-            || (!own_lid.is_empty() && raw_chat_digits == own_lid));
-
-    if src.is_from_me {
-        if !app.config.self_chat || !is_self_chat {
-            return;
+    let Some(route) = classify_inbound_route(&InboundIdentity {
+        is_from_me: src.is_from_me,
+        is_group: src.is_group,
+        own_pn: &own_pn,
+        own_lid: &own_lid,
+        raw_chat: &src.chat.to_string(),
+        chat_digits: &chat_digits,
+        sender_digits: &sender_digits,
+        recipient_digits: recipient_digits.as_deref(),
+        self_chat_enabled: app.config.self_chat,
+        allowed_users: &app.config.allowed_users,
+    }) else {
+        if !src.is_from_me {
+            info!(
+                "[WA] Ignored unauthorized sender digits={} chat={} sender={}",
+                sender_digits, src.chat, src.sender
+            );
         }
-    } else if !app.config.allowed_users.contains(&sender_digits) {
-        info!(
-            "[WA] Ignored unauthorized sender digits={} chat={} sender={}",
-            sender_digits, src.chat, src.sender
-        );
         return;
-    }
+    };
 
+    let chat_key = route.chat_key;
+    let effective_digits = route.effective_digits;
     if !app.check_and_mark_rate_limit(&chat_key) {
         return;
     }
 
     let reply_jid = src.chat.clone();
-    let effective_digits = if is_self_chat && !own_pn.is_empty() {
-        own_pn
-    } else {
-        sender_digits
-    };
-
-    app.remember_reply_jid(&effective_digits, &reply_jid.to_string());
-    info!("[WA] Inbound from {effective_digits}: {}", truncate(&text, 120));
+    if !src.is_group {
+        app.remember_reply_jid(&effective_digits, &reply_jid.to_string());
+    }
+    info!(
+        "[WA] Inbound from {effective_digits} (self={}, chat={}): {}",
+        route.is_self_chat,
+        src.chat,
+        truncate(&text, 120)
+    );
 
     app.append_message_log(LoggedMessage {
         ts: Utc::now().to_rfc3339(),
@@ -801,13 +844,13 @@ async fn handle_inbound_message(
 
     enqueue_chat_task(
         queues,
-        &chat_key,
+        &chat_key.clone(),
         app,
         ctrl,
         oc,
         client,
         ChatTask {
-            chat_key: chat_key.clone(),
+            chat_key,
             digits: effective_digits,
             reply_jid,
             text,
@@ -1018,33 +1061,93 @@ async fn recover_pending_turns(app: &AppState, ctrl: &BridgeController, oc: &Ope
     }
 }
 
-async fn resolve_sender(client: &Client, src: &whatsapp_rust::wacore::types::message::MessageSource) -> (String, String) {
-    let candidates = [
-        src.sender_alt.as_ref(),
-        src.recipient_alt.as_ref(),
-        Some(&src.sender),
-        Some(&src.chat),
-    ];
-    for maybe_jid in candidates.into_iter().flatten() {
-        if !maybe_jid.is_lid() && maybe_jid.server == whatsapp_rust::Server::Pn {
-            let digits = normalize_digits(&maybe_jid.to_string());
-            if !digits.is_empty() {
-                return (digits.clone(), digits);
-            }
+struct InboundIdentity<'a> {
+    is_from_me: bool,
+    is_group: bool,
+    own_pn: &'a str,
+    own_lid: &'a str,
+    raw_chat: &'a str,
+    chat_digits: &'a str,
+    sender_digits: &'a str,
+    recipient_digits: Option<&'a str>,
+    self_chat_enabled: bool,
+    allowed_users: &'a HashSet<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct InboundRoute {
+    effective_digits: String,
+    chat_key: String,
+    is_self_chat: bool,
+}
+
+fn is_self_digits(digits: &str, own_pn: &str, own_lid: &str) -> bool {
+    !digits.is_empty()
+        && ((!own_pn.is_empty() && digits == own_pn)
+            || (!own_lid.is_empty() && digits == own_lid))
+}
+
+fn classify_inbound_route(input: &InboundIdentity<'_>) -> Option<InboundRoute> {
+    let raw_chat_digits = normalize_digits(input.raw_chat);
+
+    if input.is_from_me {
+        if input.is_group || !input.self_chat_enabled {
+            return None;
         }
-    }
-    for lookup_jid in [&src.sender, &src.chat] {
-        if lookup_jid.is_lid()
-            && let Ok(Some(entry)) = client.get_lid_pn_entry(lookup_jid).await
+        // Only treat an own-device message as self-chat when the destination CHAT (never sender)
+        // is self. Outgoing DMs to contacts have is_from_me=true and chat=peer; ignore them.
+        let chat_is_self = is_self_digits(input.chat_digits, input.own_pn, input.own_lid)
+            || is_self_digits(&raw_chat_digits, input.own_pn, input.own_lid);
+        if !chat_is_self {
+            return None;
+        }
+        if let Some(rd) = input.recipient_digits.filter(|s| !s.is_empty())
+            && !is_self_digits(rd, input.own_pn, input.own_lid)
         {
-            let digits = normalize_digits(&entry.phone_number);
-            if !digits.is_empty() {
-                return (digits.clone(), digits);
-            }
+            return None;
         }
+        let effective = if !input.own_pn.is_empty() {
+            input.own_pn.to_string()
+        } else {
+            input.own_lid.to_string()
+        };
+        if effective.is_empty() {
+            return None;
+        }
+        return Some(InboundRoute {
+            chat_key: effective.clone(),
+            effective_digits: effective,
+            is_self_chat: true,
+        });
     }
-    let fallback = normalize_digits(&src.chat.to_string());
-    (fallback, src.chat.to_string())
+
+    if input.sender_digits.is_empty() || !input.allowed_users.contains(input.sender_digits) {
+        return None;
+    }
+
+    // Extra guard for DMs: if chat is a PN JID (@s.whatsapp.net), its digits must match the sender.
+    if !input.is_group
+        && (input.raw_chat.ends_with("@s.whatsapp.net") || input.raw_chat.ends_with("@c.us"))
+        && raw_chat_digits != input.sender_digits
+    {
+        warn!(
+            "[WA] Ignoring DM with mismatched chat={} sender={}",
+            input.raw_chat, input.sender_digits
+        );
+        return None;
+    }
+
+    let chat_key = if input.is_group {
+        format!("group:{}", input.raw_chat)
+    } else {
+        input.sender_digits.to_string()
+    };
+
+    Some(InboundRoute {
+        effective_digits: input.sender_digits.to_string(),
+        chat_key,
+        is_self_chat: false,
+    })
 }
 
 async fn resolve_jid_digits(client: &Client, jid: &Jid, alt: Option<&Jid>) -> String {
@@ -1135,4 +1238,101 @@ fn truncate(s: &str, max_chars: usize) -> String {
         out.push_str("...");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_dm_to_peer_is_never_classified_as_self_chat() {
+        let allowed: HashSet<String> = ["916281165645", "919392616994"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Outgoing DM from own account to allowed peer (LID) -> MUST be ignored (None).
+        let route = classify_inbound_route(&InboundIdentity {
+            is_from_me: true,
+            is_group: false,
+            own_pn: "916281165645",
+            own_lid: "127543382396992",
+            raw_chat: "192680906735851@lid",
+            chat_digits: "919392616994",
+            sender_digits: "916281165645",
+            recipient_digits: Some("919392616994"),
+            self_chat_enabled: true,
+            allowed_users: &allowed,
+        });
+        assert_eq!(route, None);
+
+        // Even with unresolved recipient LID, sender=own_pn must NOT leak self_chat!
+        let route_unresolved = classify_inbound_route(&InboundIdentity {
+            is_from_me: true,
+            is_group: false,
+            own_pn: "916281165645",
+            own_lid: "127543382396992",
+            raw_chat: "192680906735851@lid",
+            chat_digits: "192680906735851",
+            sender_digits: "916281165645",
+            recipient_digits: Some("192680906735851"),
+            self_chat_enabled: true,
+            allowed_users: &allowed,
+        });
+        assert_eq!(route_unresolved, None);
+    }
+
+    #[test]
+    fn self_note_and_peer_inbound_route_exclusively_to_own_chat_keys() {
+        let allowed: HashSet<String> = ["916281165645", "919392616994"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Message Yourself (LID) -> canonicalizes to own_pn.
+        let self_route = classify_inbound_route(&InboundIdentity {
+            is_from_me: true,
+            is_group: false,
+            own_pn: "916281165645",
+            own_lid: "127543382396992",
+            raw_chat: "127543382396992@lid",
+            chat_digits: "127543382396992",
+            sender_digits: "",
+            recipient_digits: None,
+            self_chat_enabled: true,
+            allowed_users: &allowed,
+        })
+        .unwrap();
+        assert_eq!(
+            self_route,
+            InboundRoute {
+                effective_digits: "916281165645".to_string(),
+                chat_key: "916281165645".to_string(),
+                is_self_chat: true,
+            }
+        );
+
+        // Inbound DM from allowed peer (LID) -> peer's chat key, not self.
+        let peer_route = classify_inbound_route(&InboundIdentity {
+            is_from_me: false,
+            is_group: false,
+            own_pn: "916281165645",
+            own_lid: "127543382396992",
+            raw_chat: "192680906735851@lid",
+            chat_digits: "919392616994",
+            sender_digits: "919392616994",
+            recipient_digits: None,
+            self_chat_enabled: true,
+            allowed_users: &allowed,
+        })
+        .unwrap();
+        assert_eq!(
+            peer_route,
+            InboundRoute {
+                effective_digits: "919392616994".to_string(),
+                chat_key: "919392616994".to_string(),
+                is_self_chat: false,
+            }
+        );
+    }
 }

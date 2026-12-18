@@ -223,17 +223,65 @@ impl AppState {
     }
 
     pub fn remember_reply_jid(&self, digits: &str, jid: &str) {
-        if digits.is_empty() || jid.is_empty() {
+        if digits.is_empty() || jid.is_empty() || !is_consistent_reply_jid(digits, jid) {
+            if !digits.is_empty() && !jid.is_empty() {
+                log::warn!("[WA] Ignoring mismatched reply JID '{jid}' for digits '{digits}'");
+            }
             return;
         }
         let Ok(mut guard) = self.inner.write() else {
             return;
         };
-        let changed = guard.reply_jids.get(digits).map(String::as_str) != Some(jid);
+        let mut changed = guard.reply_jids.get(digits).map(String::as_str) != Some(jid);
+        let prev_len = guard.reply_jids.len();
+        guard.reply_jids.retain(|k, v| k == digits || v != jid);
+        if guard.reply_jids.len() != prev_len {
+            changed = true;
+        }
         if !changed {
             return;
         }
         guard.reply_jids.insert(digits.to_string(), jid.to_string());
+        let file = ReplyJidsFile {
+            last_digits: None,
+            jids: guard.reply_jids.clone(),
+        };
+        drop(guard);
+        let _ = write_json_atomic(&self.config.reply_jids_file(), &file);
+    }
+
+    /// Removes corrupted or colliding `reply-jids.json` entries using the connected account's PN/LID.
+    pub fn sanitize_reply_jids(&self, own_pn: Option<&str>, own_lid: Option<&str>) {
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        let own_pn = own_pn.map(normalize_digits).filter(|s| !s.is_empty());
+        let own_lid = own_lid.map(normalize_digits).filter(|s| !s.is_empty());
+        let before = guard.reply_jids.clone();
+
+        guard.reply_jids.retain(|digits, jid| {
+            if !is_consistent_reply_jid(digits, jid) {
+                return false;
+            }
+            let jid_digits = normalize_digits(jid);
+            let is_lid = jid.ends_with("@lid");
+            if let (Some(pn), Some(lid)) = (own_pn.as_deref(), own_lid.as_deref()) {
+                if digits == pn && is_lid && jid_digits != lid {
+                    log::warn!("[WA] Removing poisoned self reply_jid '{jid}' for '{pn}' (expected LID '{lid}')");
+                    return false;
+                }
+                if digits != pn && ((is_lid && jid_digits == lid) || (!is_lid && jid_digits == pn)) {
+                    log::warn!("[WA] Removing self JID '{jid}' incorrectly stored under '{digits}'");
+                    return false;
+                }
+            }
+            true
+        });
+
+        let changed = guard.reply_jids != before;
+        if !changed {
+            return;
+        }
         let file = ReplyJidsFile {
             last_digits: None,
             jids: guard.reply_jids.clone(),
@@ -275,6 +323,15 @@ impl AppState {
             .read()
             .map(|g| g.sent_ids.contains_key(id))
             .unwrap_or(false)
+    }
+
+    pub fn mark_turn_active(&self, session_id: &str, digits: &str) {
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        guard
+            .active_turns
+            .insert(session_id.to_string(), digits.to_string());
     }
 
     pub fn begin_turn(&self, turn: PendingTurn) {
@@ -372,34 +429,19 @@ impl AppState {
                 )));
             }
         } else {
-            // No session_id supplied: never guess from a global lastDigits.
+            // No session_id supplied: never guess from active_turns or lastDigits.
             match (requested_to, guard.active_turns.len()) {
                 (Some(req_digits), 0) => req_digits,
-                (Some(req_digits), 1) => {
-                    let (active_sid, active_digits) = guard.active_turns.iter().next().unwrap();
-                    if active_digits != &req_digits {
-                        return Err(ResolveTargetError::Forbidden(format!(
-                            "Active WhatsApp session {active_sid} is locked to {active_digits}; cannot send to {req_digits} without session authorization"
-                        )));
-                    }
-                    req_digits
-                }
                 (Some(_), n) => {
-                    return Err(ResolveTargetError::Ambiguous(format!(
-                        "{n} WhatsApp sessions are active concurrently; pass session_id alongside 'to' to verify ownership"
+                    return Err(ResolveTargetError::Forbidden(format!(
+                        "{n} WhatsApp turn(s) active right now; pass your session_id from [WhatsApp chat=... session_id=...] alongside 'to'."
                     )));
                 }
-                (None, 1) => guard.active_turns.values().next().unwrap().clone(),
-                (None, 0) => {
+                (None, _) => {
                     return Err(ResolveTargetError::Ambiguous(
-                        "No active WhatsApp turn right now; pass explicit 'to' (or session_id)."
+                        "session_id (or explicit 'to' when no WhatsApp turn is active) is required; pass session_id from your [WhatsApp chat=... session_id=...] header."
                             .to_string(),
                     ));
-                }
-                (None, n) => {
-                    return Err(ResolveTargetError::Ambiguous(format!(
-                        "{n} WhatsApp sessions are active concurrently; pass your session_id or 'to'."
-                    )));
                 }
             }
         };
@@ -578,6 +620,19 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+fn is_consistent_reply_jid(digits: &str, jid: &str) -> bool {
+    if digits.is_empty() || jid.is_empty() {
+        return false;
+    }
+    if jid.ends_with("@g.us") || jid.contains("@broadcast") || jid.contains("@newsletter") {
+        return false;
+    }
+    if jid.ends_with("@s.whatsapp.net") || jid.ends_with("@c.us") {
+        return normalize_digits(jid) == digits;
+    }
+    true
+}
+
 fn trim_jsonl_if_needed(path: &Path, max_lines: usize) {
     let Ok(raw) = fs::read_to_string(path) else {
         return;
@@ -648,7 +703,7 @@ mod tests {
         assert_eq!(ok.digits, "916281165645");
         assert_eq!(ok.jid, "127543382396992@lid");
 
-        // Concurrent turns without session_id reject ambiguity rather than picking wrong user.
+        // Single active turn without session_id is ALSO rejected (no silent hijack when turns overlap).
         st.begin_turn(PendingTurn {
             chat_key: "916281165645".to_string(),
             digits: "916281165645".to_string(),
@@ -657,6 +712,16 @@ mod tests {
             user_msg_id: Some("msg_1".to_string()),
             started_at_unix: 100,
         });
+        assert!(matches!(
+            st.resolve_outbound_target(None, None),
+            Err(ResolveTargetError::Ambiguous(_))
+        ));
+        assert!(matches!(
+            st.resolve_outbound_target(Some("916281165645"), None),
+            Err(ResolveTargetError::Forbidden(_))
+        ));
+
+        // Concurrent turns without session_id reject ambiguity rather than picking wrong user.
         st.begin_turn(PendingTurn {
             chat_key: "919392616994".to_string(),
             digits: "919392616994".to_string(),
@@ -669,6 +734,39 @@ mod tests {
             st.resolve_outbound_target(None, None),
             Err(ResolveTargetError::Ambiguous(_))
         ));
+        // Passing explicit session_id still succeeds even with multiple concurrent active turns.
+        let guest_ok = st.resolve_outbound_target(None, Some("ses_guest")).unwrap();
+        assert_eq!(guest_ok.digits, "919392616994");
+        assert_eq!(guest_ok.jid, "192680906735851@lid");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_and_remember_reply_jids_heal_poisoned_entries() {
+        let dir = std::env::temp_dir().join(format!("wa_jid_test_{}", uuid::Uuid::new_v4()));
+        let st = test_state(&dir);
+        st.remember_reply_jid("916281165645", "192680906735851@lid");
+        // Mismatched @s.whatsapp.net JID is rejected outright.
+        st.remember_reply_jid("916281165645", "919392616994@s.whatsapp.net");
+        assert_eq!(
+            st.resolve_outbound_target(Some("916281165645"), None).unwrap().jid,
+            "192680906735851@lid"
+        );
+
+        // Connected identity discovers own PN=916281165645, LID=127543382396992 -> removes poisoned friend LID.
+        st.sanitize_reply_jids(Some("916281165645"), Some("127543382396992"));
+        assert_eq!(
+            st.resolve_outbound_target(Some("916281165645"), None).unwrap().jid,
+            "916281165645@s.whatsapp.net"
+        );
+
+        // Moving peer LID onto owner drops duplicate under old key safely when valid.
+        st.remember_reply_jid("919392616994", "192680906735851@lid");
+        assert_eq!(
+            st.resolve_outbound_target(Some("919392616994"), None).unwrap().jid,
+            "192680906735851@lid"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
